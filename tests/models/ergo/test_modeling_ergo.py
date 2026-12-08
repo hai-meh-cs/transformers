@@ -58,6 +58,19 @@ def _test_fsdp2_mixed_dtype_training(rank, checkpoint_dir, input_ids):
         )
 
 
+def _test_fsdp2_original_checkpoint_loading(rank, checkpoint_dir):
+    reference = ErgoForCausalLM.from_pretrained(checkpoint_dir, dtype=torch.bfloat16, attn_implementation="sdpa")
+    model = ErgoForCausalLM.from_pretrained(
+        checkpoint_dir,
+        dtype=torch.bfloat16,
+        attn_implementation="sdpa",
+        distributed_config=DistributedConfig(fsdp_size=2, fsdp_cpu_offload=False),
+    )
+    reference_parameters = dict(reference.named_parameters())
+    for name, parameter in model.named_parameters():
+        torch.testing.assert_close(parameter.full_tensor().cpu(), reference_parameters[name], rtol=0, atol=0, msg=name)
+
+
 class ErgoModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = ErgoModel
@@ -115,6 +128,22 @@ class ErgoModelTest(CausalLMModelTest, unittest.TestCase):
             # Isolate FSDP grouping from the original checkpoint format's transposed weights.
             ErgoForCausalLM(config).save_pretrained(checkpoint_dir, save_original_format=False)
             run_distributed(2)(_test_fsdp2_mixed_dtype_training)(checkpoint_dir, inputs_dict["input_ids"].cpu())
+
+    @require_torch_greater_or_equal("2.8")
+    @is_fsdp_test
+    def test_fsdp2_original_checkpoint_loading(self):
+        self._skip_if_mps()
+        self._skip_if_single_process_device()
+        self._skip_if_insufficient_devices(2)
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        # Include the released model's square shared projections, which need value checks as well as shape checks.
+        for shared_size in (config.shared_intermediate_size, config.hidden_size):
+            with self.subTest(shared_size=shared_size), tempfile.TemporaryDirectory() as checkpoint_dir:
+                config.shared_intermediate_size = shared_size
+                ErgoForCausalLM(config).save_pretrained(
+                    checkpoint_dir, save_original_format=True, max_shard_size="20KB"
+                )
+                run_distributed(2)(_test_fsdp2_original_checkpoint_loading)(checkpoint_dir)
 
 
 @require_torch

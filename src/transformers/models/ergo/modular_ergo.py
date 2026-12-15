@@ -380,9 +380,9 @@ class ErgoLinearWithFP32Output(nn.Linear):
                     allow_retain_graph=True,
                     batch_chunk_size=batch_chunk_size,
                 )
-                # Retained weight gradients can cost more than the logits workspace for very short batches.
+                # Avoid retained weight-gradient overhead for small trainable-head batches.
                 if num_tokens == 0 or (
-                    torch.is_grad_enabled() and self.weight.requires_grad and 4 * num_tokens < self.in_features
+                    torch.is_grad_enabled() and self.weight.requires_grad and num_tokens < self.in_features
                 ):
                     loss_options = None
                 # Keep both logits and their gradients in FP32, after the usual branch-dtype rounding.
@@ -622,6 +622,22 @@ class ErgoForCausalLM(DeepseekV3ForCausalLM):
     def __init__(self, config: ErgoConfig):
         super().__init__(config)
         self.lm_head = ErgoLinearWithFP32Output(config.hidden_size, config.vocab_size, cast_input_to_weight_dtype=True)
+
+    @property
+    def supports_loss_only(self):
+        """Whether a loss-only caller can use the current head and runtime."""
+        return (
+            is_torch_greater_or_equal("2.14")
+            and self.loss_function is ForCausalLMLoss
+            and isinstance(self.lm_head, ErgoLinearWithFP32Output)
+            and type(self).forward is ErgoForCausalLM.forward
+            and type(self.lm_head).forward is ErgoLinearWithFP32Output.forward
+            and "forward" not in self.__dict__
+            and "forward" not in self.lm_head.__dict__
+            and self.lm_head.weight.device.type in ("cpu", "cuda")
+            and (self.tp_size or 1) == 1
+            and not getattr(self, "is_quantized", False)
+        )
 
     def _get_resized_lm_head(self, old_lm_head, new_num_tokens=None, transposed=False, mean_resizing=True):
         resized = super()._get_resized_lm_head(old_lm_head, new_num_tokens, transposed, mean_resizing)

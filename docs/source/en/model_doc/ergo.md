@@ -85,9 +85,18 @@ message = generator(messages, max_new_tokens=512)[0]["generated_text"][-1]
 
 ## Training without returning logits
 
-With PyTorch 2.14 or later, pass `skip_logits=True` when only the causal language modeling loss is needed.
+With PyTorch 2.14 or later, [`Trainer`] automatically requests loss-only execution for the built-in causal loss
+on a compatible, unquantized Ergo model. This also works with PEFT adapters on attention projections.
+Custom losses, label smoothing, calls requesting outputs, evaluation and generation keep their usual logits.
+Older PyTorch versions, wrapped output heads, tensor/context/sequence parallelism and DeepSpeed retain the ordinary path.
+Set `TrainingArguments(use_loss_only=False)` if instrumentation or forward hooks need training logits.
+An explicit `skip_logits` value in the batch takes precedence.
+
+For a direct model call, pass `skip_logits=True` when only the causal language modeling loss is needed.
+Direct calls still return logits by default.
 The output head uses chunked cross-entropy while preserving Ergo's FP32 projection and gradient computation.
-For very short batches with a trainable head, it automatically uses the ordinary loss to avoid extra gradient buffers.
+For batches with fewer supervised targets than hidden dimensions and a trainable head, it uses ordinary autograd
+to avoid an extra retained weight-gradient buffer.
 Labels are shifted as usual, and `-100` labels are ignored. Use an unquantized model such as
 `Amazon-FMR/Ergo-bf16`, loaded for training.
 

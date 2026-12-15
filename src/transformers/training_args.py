@@ -342,6 +342,9 @@ class TrainingArguments:
 
         > Additional Optimizations
 
+        use_loss_only (`bool`, *optional*, defaults to `True`):
+            Let compatible models omit logits when Trainer only needs their built-in loss. Calls requesting outputs,
+            custom losses and label smoothing keep the ordinary path. Set to `False` if forward hooks need logits.
         use_cache (`bool`, *optional*, defaults to `False`):
             Whether or not to enable cache for the model. For training, this is usually not needed apart from some PEFT methods that uses `cache`.
         neftune_noise_alpha (`Optional[float]`):
@@ -968,6 +971,10 @@ class TrainingArguments:
     )
 
     # --- Additional Optimizations ---
+    use_loss_only: bool = field(
+        default=True,
+        metadata={"help": "Let compatible models omit logits when only their built-in training loss is needed."},
+    )
     use_cache: bool = field(
         default=False,
         metadata={

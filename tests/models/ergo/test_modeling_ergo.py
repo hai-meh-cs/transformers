@@ -20,7 +20,13 @@ from unittest.mock import patch
 from parameterized import parameterized
 
 from transformers import is_torch_available
-from transformers.testing_utils import is_fsdp_test, require_torch, require_torch_greater_or_equal, torch_device
+from transformers.testing_utils import (
+    is_fsdp_test,
+    require_accelerate,
+    require_torch,
+    require_torch_greater_or_equal,
+    torch_device,
+)
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...distributed_testing_utils import _get_rank_device, run_distributed
@@ -59,9 +65,15 @@ def _test_fsdp2_mixed_dtype_training(rank, checkpoint_dir, input_ids, skip_logit
     for name, parameter in model.named_parameters():
         expected_parameter = reference_parameters[name]
         assert parameter.dtype == expected_parameter.dtype, name
-        torch.testing.assert_close(
-            parameter.grad.full_tensor(), expected_parameter.grad, rtol=2e-2, atol=1e-5, msg=name
-        )
+        actual_gradient = parameter.grad.full_tensor()
+        if skip_logits:
+            # Use the same norm bound as the unsharded loss test: BF16 rounding can amplify near-zero relative errors.
+            reference_gradient = expected_parameter.grad.float()
+            difference = actual_gradient.float() - reference_gradient
+            assert torch.isfinite(actual_gradient).all(), name
+            assert difference.norm() <= 0.005 * reference_gradient.norm() + 1e-7, name
+        else:
+            torch.testing.assert_close(actual_gradient, expected_parameter.grad, rtol=2e-2, atol=1e-5)
 
 
 class ErgoModelTester(CausalLMModelTester):
@@ -189,6 +201,115 @@ class ErgoModelTest(CausalLMModelTest, UnittestCompatMixin):
         self.assertGreater(torch.count_nonzero(gradient), 0)
         torch.testing.assert_close(scaled_gradient, 2 * gradient)
 
+    @require_accelerate
+    @require_torch_greater_or_equal("2.14")
+    def test_trainer_loss_only_contracts(self):
+        from transformers import Trainer, TrainingArguments
+
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        model = ErgoForCausalLM(config).to(torch_device).train()
+        inputs = {**inputs, "labels": inputs["input_ids"].clone(), "use_cache": False}
+        with tempfile.TemporaryDirectory() as root:
+            trainer = Trainer(model=model, args=TrainingArguments(output_dir=root, report_to="none"))
+            original = {key: value.clone() if torch.is_tensor(value) else value for key, value in inputs.items()}
+            with patch(
+                "torch.nn.functional.linear_cross_entropy", wraps=torch.nn.functional.linear_cross_entropy
+            ) as op:
+                expected = trainer.compute_loss(model, {**inputs, "skip_logits": False})
+                op.assert_not_called()
+                actual = trainer.compute_loss(model, inputs)
+                op.assert_called_once()
+                torch.testing.assert_close(actual, expected, rtol=0, atol=2e-5)
+                op.reset_mock()
+                _, output = trainer.compute_loss(model, inputs, return_outputs=True)
+                op.assert_not_called()
+                self.assertIsNotNone(output.logits)
+                with patch(
+                    "torch.nn.functional.linear_cross_entropy", side_effect=RuntimeError("loss failed")
+                ) as loss:
+                    with self.assertRaisesRegex(RuntimeError, "loss failed"):
+                        trainer.compute_loss(model, inputs)
+                    self.assertEqual(loss.call_count, 1)
+                trainer.args.use_loss_only = False
+                trainer.compute_loss(model, inputs)
+                op.assert_not_called()
+            self.assertEqual(inputs.keys(), original.keys())
+            for key, value in original.items():
+                if torch.is_tensor(value):
+                    torch.testing.assert_close(inputs[key], value, rtol=0, atol=0)
+                else:
+                    self.assertEqual(inputs[key], value)
+            self.assertIsNotNone(model(**inputs).logits)
+
+    @require_torch_greater_or_equal("2.14")
+    def test_loss_only_capability_tracks_runtime_and_head(self):
+        from transformers.models.ergo import modeling_ergo
+
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        model = ErgoForCausalLM(config)
+        self.assertTrue(model.supports_loss_only)
+        with patch.object(modeling_ergo, "is_torch_greater_or_equal", return_value=False):
+            self.assertFalse(model.supports_loss_only)
+        model._tp_size = 2
+        self.assertFalse(model.supports_loss_only)
+        model._tp_size = 1
+        model.is_quantized = True
+        self.assertFalse(model.supports_loss_only)
+        model.is_quantized = False
+        model.loss_function = lambda logits, **kwargs: logits.square().mean()
+        self.assertFalse(model.supports_loss_only)
+        del model._loss_function
+        model.lm_head = torch.nn.Linear(config.hidden_size, config.vocab_size)
+        self.assertFalse(model.supports_loss_only)
+
+    @require_accelerate
+    @require_torch_greater_or_equal("2.14")
+    def test_trainer_loss_only_fallbacks(self):
+        from transformers import Trainer, TrainingArguments
+
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        model = ErgoForCausalLM(config).to(torch_device).train()
+        inputs = {**inputs, "labels": inputs["input_ids"].clone(), "use_cache": False}
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("torch.nn.functional.linear_cross_entropy", wraps=torch.nn.functional.linear_cross_entropy) as op,
+        ):
+            trainer = Trainer(model=model, args=TrainingArguments(output_dir=root, report_to="none"))
+            for method in ("get_tp_size", "get_cp_size", "get_sp_size"):
+                with self.subTest(method=method), patch.object(trainer, method, return_value=2):
+                    trainer.compute_loss(model, inputs.copy())
+                    op.assert_not_called()
+            for owner, attribute in ((trainer.args, "use_liger_kernel"), (trainer, "is_deepspeed_enabled")):
+                with self.subTest(attribute=attribute), patch.object(owner, attribute, True):
+                    trainer.compute_loss(model, inputs.copy())
+                    op.assert_not_called()
+            for smoother, custom in ((True, False), (False, True)):
+                with self.subTest(smoother=smoother, custom=custom):
+                    args = TrainingArguments(
+                        output_dir=root, report_to="none", label_smoothing_factor=0.1 if smoother else 0
+                    )
+
+                    def custom_loss(outputs, labels, **kwargs):
+                        self.assertIsNotNone(outputs.logits)
+                        return outputs.logits.square().mean()
+
+                    trainer = Trainer(model=model, args=args, compute_loss_func=custom_loss if custom else None)
+                    loss = trainer.compute_loss(model, inputs.copy())
+                    self.assertTrue(torch.isfinite(loss))
+                    op.assert_not_called()
+
+            # A subclass that consumes logits after calling super().forward must retain them.
+            class LogitConsumer(ErgoForCausalLM):
+                def forward(self, *args, **kwargs):
+                    output = super().forward(*args, **kwargs)
+                    output.loss = output.loss + output.logits.square().mean()
+                    return output
+
+            consumer = LogitConsumer(config).to(torch_device)
+            trainer = Trainer(model=consumer, args=TrainingArguments(output_dir=root, report_to="none"))
+            self.assertTrue(torch.isfinite(trainer.compute_loss(consumer, inputs)))
+            op.assert_not_called()
+
     @parameterized.expand(["suffix", "positions", "per_sample", "ragged", "empty"])
     @require_torch_greater_or_equal("2.14")
     def test_chunked_loss_selected_targets(self, selection):
@@ -274,6 +395,30 @@ class ErgoModelTest(CausalLMModelTest, UnittestCompatMixin):
         self.assertEqual(projection.call_args.args[2].tolist(), [labels[0, 2].item()])
         loss.backward()
         self.assertTrue(torch.isfinite(model.lm_head.weight.grad).all())
+
+    @require_torch_greater_or_equal("2.14")
+    def test_small_trainable_loss_does_not_retain_precomputed_weight_gradient(self):
+        from transformers.models.ergo.modeling_ergo import ErgoLinearWithFP32Output
+
+        torch.manual_seed(0)
+        head = ErgoLinearWithFP32Output(128, 1024).to(torch_device)
+        hidden = torch.randn(48, 128, device=torch_device, requires_grad=True)
+        labels = torch.randint(1024, (48,), device=torch_device)
+        expected = torch.nn.functional.cross_entropy(head(hidden), labels, reduction="sum")
+        expected_gradients = torch.autograd.grad(expected, (hidden, head.weight))
+        actual = head(hidden, labels=labels)
+        pending, seen = [actual.grad_fn], set()
+        while pending:
+            node = pending.pop()
+            if node is None or node in seen:
+                continue
+            seen.add(node)
+            self.assertIsNone(getattr(node, "_gw", None))
+            pending.extend(parent for parent, _ in node.next_functions)
+        actual_gradients = torch.autograd.grad(actual, (hidden, head.weight))
+        torch.testing.assert_close(actual, expected)
+        for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients):
+            torch.testing.assert_close(actual_gradient, expected_gradient)
 
     @require_torch_greater_or_equal("2.14")
     def test_chunked_loss_requires_supported_head_and_loss(self):

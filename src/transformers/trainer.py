@@ -2210,6 +2210,20 @@ class Trainer:
             if num_items_in_batch is not None:
                 kwargs["num_items_in_batch"] = num_items_in_batch
             inputs = {**inputs, **kwargs}
+        if (
+            self.args.use_loss_only
+            and not return_outputs
+            and self.label_smoother is None
+            and self.compute_loss_func is None
+            and inputs.get("labels") is not None
+            and "skip_logits" not in inputs
+            and not self.args.use_liger_kernel
+            and not self.is_deepspeed_enabled
+            and self.get_tp_size() == self.get_cp_size() == self.get_sp_size() == 1
+        ):
+            unwrapped_model = unwrap_peft_model(self.accelerator.unwrap_model(model))
+            if getattr(unwrapped_model, "supports_loss_only", False):
+                inputs = {**inputs, "skip_logits": True}
         outputs = model(**inputs)
 
         # User-defined compute_loss function

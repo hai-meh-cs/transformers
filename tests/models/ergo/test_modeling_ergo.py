@@ -189,6 +189,92 @@ class ErgoModelTest(CausalLMModelTest, UnittestCompatMixin):
         self.assertGreater(torch.count_nonzero(gradient), 0)
         torch.testing.assert_close(scaled_gradient, 2 * gradient)
 
+    @parameterized.expand(["suffix", "positions", "per_sample", "ragged", "empty"])
+    @require_torch_greater_or_equal("2.14")
+    def test_chunked_loss_selected_targets(self, selection):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        inputs_dict = {name: value[:2] for name, value in inputs_dict.items()}
+        model = ErgoForCausalLM(config).to(torch_device).eval()
+        with torch.no_grad():
+            for name, parameter in model.named_parameters():
+                if "residual_gate" in name:
+                    parameter.fill_(0.5)
+        labels = inputs_dict["input_ids"].clone()
+        labels[0, 1] = -100
+        targets = torch.nn.functional.pad(labels, (0, 1), value=-100)[..., 1:]
+        if selection == "suffix":
+            selector, selected_targets = 2, targets[:, -2:]
+        elif selection == "positions":
+            # Reordering and duplicates must retain their target alignment and multiplicity.
+            selector = torch.tensor([2, 0, 2], device=torch_device)
+            selected_targets = targets[:, selector]
+        elif selection == "per_sample":
+            selector = torch.tensor([[2, 0], [1, 2]], device=torch_device)
+            selected_targets = targets.gather(1, selector)
+        elif selection == "ragged":
+            selector = torch.zeros_like(labels, dtype=torch.bool)
+            selector[0, 0] = True
+            selector[1, 1:3] = True
+            selected_targets = targets[selector]
+        else:
+            selector = torch.empty((2, 0), dtype=torch.long, device=torch_device)
+            selected_targets = targets[:, :0]
+
+        for trainable_head in (False, True):
+            model.lm_head.requires_grad_(trainable_head)
+            model.zero_grad(set_to_none=True)
+            expected = model(
+                **inputs_dict,
+                labels=labels,
+                use_cache=False,
+                logits_to_keep=selector,
+                shift_labels=selected_targets.contiguous(),
+                num_items_in_batch=11,
+            )
+            expected.loss.backward()
+            gradients = {
+                name: parameter.grad.clone()
+                for name, parameter in model.named_parameters()
+                if parameter.grad is not None
+            }
+            for explicit_shift in (False, True):
+                with self.subTest(trainable_head=trainable_head, explicit_shift=explicit_shift):
+                    model.zero_grad(set_to_none=True)
+                    kwargs = {"shift_labels": selected_targets} if explicit_shift else {}
+                    actual = model(
+                        **inputs_dict,
+                        labels=labels,
+                        use_cache=False,
+                        skip_logits=True,
+                        logits_to_keep=selector,
+                        num_items_in_batch=11,
+                        **kwargs,
+                    )
+                    self.assertIsNone(actual.logits)
+                    torch.testing.assert_close(actual.loss, expected.loss, rtol=0, atol=2e-5)
+                    actual.loss.backward()
+                    for name, parameter in model.named_parameters():
+                        if name in gradients:
+                            torch.testing.assert_close(parameter.grad, gradients[name], rtol=2e-4, atol=2e-6)
+                        else:
+                            self.assertIsNone(parameter.grad, name)
+
+    @require_torch_greater_or_equal("2.14")
+    def test_chunked_loss_skips_ignored_projection(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = ErgoForCausalLM(config).to(torch_device).train()
+        labels = torch.full_like(inputs_dict["input_ids"], -7)
+        labels[0, 2] = inputs_dict["input_ids"][0, 2]
+        with patch(
+            "transformers.models.ergo.modeling_ergo.F.linear_cross_entropy",
+            wraps=torch.nn.functional.linear_cross_entropy,
+        ) as projection:
+            loss = model(**inputs_dict, labels=labels, use_cache=False, skip_logits=True, ignore_index=-7).loss
+        self.assertEqual(projection.call_args.args[0].shape[0], 1)
+        self.assertEqual(projection.call_args.args[2].tolist(), [labels[0, 2].item()])
+        loss.backward()
+        self.assertTrue(torch.isfinite(model.lm_head.weight.grad).all())
+
     @require_torch_greater_or_equal("2.14")
     def test_chunked_loss_requires_supported_head_and_loss(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -196,8 +282,8 @@ class ErgoModelTest(CausalLMModelTest, UnittestCompatMixin):
         labels = inputs_dict["input_ids"]
         with self.assertRaisesRegex(ValueError, "requires labels"):
             model(**inputs_dict, skip_logits=True)
-        with self.assertRaisesRegex(ValueError, "logits_to_keep=0"):
-            model(**inputs_dict, labels=labels, skip_logits=True, logits_to_keep=1)
+        with self.assertRaisesRegex(ValueError, "selected hidden-state"):
+            model(**inputs_dict, labels=labels, skip_logits=True, logits_to_keep=1, shift_labels=labels)
         with (
             patch("transformers.models.ergo.modeling_ergo.is_torch_greater_or_equal", return_value=False),
             self.assertRaisesRegex(ImportError, "PyTorch 2.14"),

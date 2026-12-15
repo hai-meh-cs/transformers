@@ -91,6 +91,11 @@ For very short batches with a trainable head, it automatically uses the ordinary
 Labels are shifted as usual, and `-100` labels are ignored. Use an unquantized model such as
 `Amazon-FMR/Ergo-bf16`, loaded for training.
 
+In eager execution, ignored targets are removed before the output projection. `logits_to_keep` can also select
+positions before the chunked loss. Labels are shifted before selection; if you pass `shift_labels` explicitly,
+align them with the selected positions. For compiled or captured execution, automatic compaction is disabled to
+avoid data-dependent shapes. Integer `logits_to_keep` indices prepared with the batch still allow selection.
+
 ```python
 model.train()
 outputs = model(**inputs, labels=inputs["input_ids"], use_cache=False, skip_logits=True)
@@ -104,7 +109,7 @@ Repeated backward calls are supported. On the chunked path, precomputed head-gra
 the loss is referenced, even after backward. In custom training loops, release `outputs` and any other references to its
 loss before the next forward; keep only detached values or scalars for logging.
 
-This option supports the default loss with `logits_to_keep=0`. Tensor parallelism, quantized or adapter-wrapped
+This option supports the default causal language modeling loss. Tensor parallelism, quantized or adapter-wrapped
 output heads, and higher-order differentiation are not supported. It is opt-in on each forward call;
 ordinary forwards and generation continue returning logits.
 

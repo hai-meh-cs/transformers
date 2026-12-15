@@ -37,7 +37,7 @@ from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPas
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torch_greater_or_equal
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torch_greater_or_equal, is_tracing
 from ...utils.generic import maybe_autocast, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_ergo import ErgoConfig
@@ -359,6 +359,13 @@ class ErgoLinearWithFP32Output(nn.Linear):
         self.cast_input_to_weight_dtype = cast_input_to_weight_dtype
 
     def forward(self, hidden_states, labels=None, ignore_index=-100):
+        if labels is not None and not is_tracing(hidden_states):
+            # Compact before projection; graph capture needs statically shaped inputs instead.
+            labels = labels.reshape(-1)
+            selected = (labels != ignore_index).nonzero(as_tuple=True)[0]
+            if selected.numel() < labels.numel():
+                hidden_states = hidden_states.reshape(-1, self.in_features).index_select(0, selected)
+                labels = labels.index_select(0, selected)
         # Round the operands to the branch dtype and accumulate into fp32 for router and vocabulary logits.
         if self.cast_input_to_weight_dtype:
             hidden_states = hidden_states.to(self.weight.dtype)
@@ -379,7 +386,9 @@ class ErgoLinearWithFP32Output(nn.Linear):
                     batch_chunk_size=batch_chunk_size,
                 )
                 # Retained weight gradients can cost more than the logits workspace for very short batches.
-                if torch.is_grad_enabled() and self.weight.requires_grad and 4 * num_tokens < self.in_features:
+                if num_tokens == 0 or (
+                    torch.is_grad_enabled() and self.weight.requires_grad and 4 * num_tokens < self.in_features
+                ):
                     loss_options = None
                 # Keep both logits and their gradients in FP32, after the usual branch-dtype rounding.
                 return F.linear_cross_entropy(
@@ -674,8 +683,8 @@ class ErgoForCausalLM(ErgoPreTrainedModel, GenerationMixin):
         if skip_logits:
             if not is_torch_greater_or_equal("2.14"):
                 raise ImportError("Ergo's skip_logits=True requires PyTorch 2.14 or later.")
-            if labels is None or not isinstance(logits_to_keep, int) or logits_to_keep != 0:
-                raise ValueError("skip_logits=True requires labels and logits_to_keep=0.")
+            if labels is None:
+                raise ValueError("skip_logits=True requires labels.")
             if self.loss_function is not ForCausalLMLoss:
                 raise ValueError("skip_logits=True requires the default causal language modeling loss.")
             if not isinstance(self.lm_head, ErgoLinearWithFP32Output) or (self.tp_size or 1) > 1:
@@ -700,8 +709,10 @@ class ErgoForCausalLM(ErgoPreTrainedModel, GenerationMixin):
             if shift_labels is None:
                 # The chunked head consumes token targets directly; it never calls ForCausalLMLoss.
                 shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]  # trf-ignore: TRF053
+                shift_labels = slice_logits_to_keep(shift_labels.unsqueeze(-1), logits_to_keep).squeeze(-1)
+            hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
             if shift_labels.shape != hidden_states.shape[:-1]:
-                raise ValueError("Shifted labels must match the hidden-state token dimensions.")
+                raise ValueError("Shifted labels must match the selected hidden-state token dimensions.")
             shift_labels = shift_labels.to(hidden_states.device).contiguous()
             # Call the module so sharding hooks also run for the loss-only path.
             loss = self.lm_head(hidden_states, labels=shift_labels, ignore_index=ignore_index)
